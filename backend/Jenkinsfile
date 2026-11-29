@@ -6,21 +6,63 @@ pipeline {
                 checkout scm
             }
         }
-        stage('Compile') {
+        stage('Build Maven') {
             steps {
                 dir('backend') {
-                    sh 'mvn compile'
+                    sh 'mvn -B clean package -DskipTests'
                 }
             }
         }
         stage('Docker Build') {
             steps {
-                sh 'docker compose build'
+                sh 'docker build -t backend-app:latest backend'
             }
         }
-        stage('Deploy') {
+        stage('Docker Push') {
             steps {
-                sh 'docker compose up -d'
+                withCredentials([usernamePassword(credentialsId: 'registry-creds', usernameVariable: 'REG_USER', passwordVariable: 'REG_PASS')]) {
+                    sh '''
+                        echo "$REG_PASS" | docker login localhost:5000 -u "$REG_USER" --password-stdin
+                        docker tag backend-app:latest localhost:5000/backend-app:latest
+                        docker push localhost:5000/backend-app:latest
+                    '''
+                }
+            }
+        }
+        stage('Deploy MySQL') {
+            steps {
+                sh '''
+                    docker network create devops-net || true
+                    docker rm -f mysql || true
+                    docker run -d --name mysql --network devops-net \
+                      -e MYSQL_ROOT_PASSWORD=root -e MYSQL_DATABASE=test_db \
+                      -v mysql-data:/var/lib/mysql mysql:8.0
+                    for i in $(seq 1 30); do
+                      docker exec mysql mysqladmin ping -h localhost -proot --silent && break
+                      sleep 3
+                    done
+                '''
+            }
+        }
+        stage('Deploy Backend') {
+            steps {
+                sh '''
+                    docker rm -f backend-app || true
+                    docker pull localhost:5000/backend-app:latest
+                    docker run -d --name backend-app --network devops-net -p 8081:8080 \
+                      -e SPRING_DATASOURCE_URL="jdbc:mysql://mysql:3306/test_db?createDatabaseIfNotExist=true" \
+                      -e SPRING_DATASOURCE_USERNAME=root -e SPRING_DATASOURCE_PASSWORD=root \
+                      localhost:5000/backend-app:latest
+                '''
+            }
+        }
+        stage('Verification') {
+            steps {
+                sh '''
+                    sleep 20
+                    docker ps
+                    docker logs backend-app
+                '''
             }
         }
     }
